@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html>
+<head>
+<meta charset="UTF-8">
+<title>Pinch Piano Stable</title>
+
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js"></script>
+<script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js"></script>
+
+<style>
+:root{
+--bg:#07090d;
+--grid:#00eaff;
+--accent:#ff2a6d;
+--panel:#11151b;
+}
+
+*{
+margin:0;
+padding:0;
+box-sizing:border-box;
+}
+
+body{
+overflow:hidden;
+background:
+radial-gradient(circle at 50% 40%, #0d1117 0%, #07090d 60%, #05070a 100%);
+font-family:monospace;
+}
+
+/* scanline บางๆ */
+body::after{
+content:"";
+position:fixed;
+inset:0;
+pointer-events:none;
+background:
+repeating-linear-gradient(
+to bottom,
+rgba(0,0,0,0.0) 0px,
+rgba(0,0,0,0.0) 2px,
+rgba(0,0,0,0.15) 3px
+);
+mix-blend-mode:overlay;
+}
+
+canvas{
+position:absolute;
+inset:0;
+}
+
+/* ถ้าเผื่อมี overlay panel */
+.panel{
+position:absolute;
+top:20px;
+left:20px;
+padding:14px 20px;
+background:var(--panel);
+border:1px solid var(--grid);
+color:var(--grid);
+letter-spacing:2px;
+box-shadow:
+0 0 10px var(--grid),
+inset 0 0 10px rgba(0,234,255,0.2);
+}
+
+/* neon text */
+.neon{
+color:var(--grid);
+text-shadow:
+0 0 5px var(--grid),
+0 0 15px var(--grid);
+}
+</style>
+</head>
+<body>
+
+<video class="input_video" autoplay playsinline style="display:none"></video>
+<canvas id="output"></canvas>
+
+<script>
+const video=document.querySelector('.input_video');
+const canvas=document.getElementById('output');
+const ctx=canvas.getContext('2d');
+
+function resize(){
+canvas.width=window.innerWidth;
+canvas.height=window.innerHeight;
+}
+resize();
+window.addEventListener("resize",resize);
+
+const COLS=6;
+const ROWS=2;
+let keyOffset=0;
+
+/* ================= AUDIO ================= */
+
+const audioCtx=new (window.AudioContext||window.webkitAudioContext)();
+document.body.addEventListener("click",()=>{
+if(audioCtx.state==="suspended") audioCtx.resume();
+});
+
+function play(freq){
+let osc=audioCtx.createOscillator();
+let gain=audioCtx.createGain();
+
+osc.type="triangle";
+osc.frequency.value=freq;
+
+osc.connect(gain);
+gain.connect(audioCtx.destination);
+
+let now=audioCtx.currentTime;
+
+gain.gain.setValueAtTime(0,now);
+gain.gain.linearRampToValueAtTime(1,now+0.01);
+gain.gain.exponentialRampToValueAtTime(0.001,now+0.5);
+
+osc.start();
+osc.stop(now+0.6);
+}
+
+function midiToFreq(m){
+return 440*Math.pow(2,(m-69)/12);
+}
+
+/* ================= NOTE ================= */
+
+function getNote(col,row){
+return 60+keyOffset+row*COLS+col;
+}
+
+function noteName(m){
+const n=["C","C#","D","D#","E","F","F#","G","G#","A","A#","B"];
+return n[m%12];
+}
+
+/* ================= PINCH ================= */
+
+const PINCH_ON=0.09;
+const PINCH_OFF=0.12;
+let rightPinch=false;
+
+function detectRightPinch(lm){
+let dx=lm[8].x-lm[4].x;
+let dy=lm[8].y-lm[4].y;
+let dist=Math.sqrt(dx*dx+dy*dy);
+
+if(!rightPinch && dist<PINCH_ON){
+rightPinch=true;
+return true;
+}
+if(rightPinch && dist>PINCH_OFF){
+rightPinch=false;
+}
+return false;
+}
+
+/* ================= LEFT CONTROL ================= */
+
+let prevLeftX=null;
+
+function handleLeft(lm){
+let x=lm[0].x;
+
+let isFist=
+lm[8].y>lm[6].y &&
+lm[12].y>lm[10].y &&
+lm[16].y>lm[14].y &&
+lm[20].y>lm[18].y;
+
+if(isFist){
+if(prevLeftX!==null){
+let dx=x-prevLeftX;
+if(Math.abs(dx)>0.02){
+if(dx>0) keyOffset--;
+else keyOffset++;
+}
+}
+prevLeftX=x;
+}else prevLeftX=null;
+}
+
+/* ================= DRAW CAMERA (FIX RATIO + MIRROR) ================= */
+
+function drawCamera(){
+
+const vw=video.videoWidth;
+const vh=video.videoHeight;
+if(!vw) return;
+
+const canvasRatio=canvas.width/canvas.height;
+const videoRatio=vw/vh;
+
+let drawWidth,drawHeight,offsetX,offsetY;
+
+if(videoRatio>canvasRatio){
+drawHeight=canvas.height;
+drawWidth=drawHeight*videoRatio;
+offsetX=(canvas.width-drawWidth)/2;
+offsetY=0;
+}else{
+drawWidth=canvas.width;
+drawHeight=drawWidth/videoRatio;
+offsetX=0;
+offsetY=(canvas.height-drawHeight)/2;
+}
+
+ctx.save();
+
+/* mirror แค่ภาพ */
+ctx.scale(-1,1);
+ctx.translate(-canvas.width,0);
+
+ctx.globalAlpha=0.4;
+ctx.drawImage(video,
+offsetX,offsetY,
+drawWidth,drawHeight);
+
+ctx.globalAlpha=1;
+
+/* overlay ดำจาง */
+ctx.fillStyle="rgba(0,0,0,0.45)";
+ctx.fillRect(0,0,canvas.width,canvas.height);
+
+ctx.restore();
+}
+
+/* ================= GRID ================= */
+
+function drawGrid(activeCol,activeRow){
+let w=canvas.width/COLS;
+let h=canvas.height/ROWS;
+
+ctx.lineWidth=6;
+ctx.strokeStyle="#0ff";
+ctx.font="bold 48px monospace";
+ctx.fillStyle="#fff";
+
+for(let r=0;r<ROWS;r++){
+for(let c=0;c<COLS;c++){
+
+ctx.strokeRect(c*w,r*h,w,h);
+
+let text=noteName(getNote(c,r));
+let tw=ctx.measureText(text).width;
+
+ctx.fillText(text,c*w+(w/2)-(tw/2),r*h+(h/2)+15);
+
+if(c===activeCol && r===activeRow){
+ctx.lineWidth=10;
+ctx.strokeStyle="#00ff00";
+ctx.strokeRect(c*w+5,r*h+5,w-10,h-10);
+ctx.strokeStyle="#0ff";
+}
+}
+}
+}
+
+/* ================= HAND ================= */
+
+
+
+/* ===== นิ้วเป็นแขนกล 3 ท่อน ===== */
+function drawHand(lm,color){
+
+let neon = color === "#ff0000" ? "#ff2a6d" : "#00eaff";
+let metal = "#222831";
+let dark  = "#0f141a";
+let joint = "#3a3f47";
+let tip   = "#d9d9d9";
+
+ctx.save();
+ctx.lineJoin="round";
+ctx.lineCap="round";
+
+function P(i){
+return {
+x:(1-lm[i].x)*canvas.width,
+y:lm[i].y*canvas.height
+};
+}
+
+/* ===== segment หลักนิ้ว ===== */
+function segment(a,b,width){
+
+let dx=b.x-a.x;
+let dy=b.y-a.y;
+let len=Math.sqrt(dx*dx+dy*dy);
+let nx=-dy/len;
+let ny=dx/len;
+
+ctx.beginPath();
+ctx.moveTo(a.x+nx*width,a.y+ny*width);
+ctx.lineTo(a.x-nx*width,a.y-ny*width);
+ctx.lineTo(b.x-nx*width,b.y-ny*width);
+ctx.lineTo(b.x+nx*width,b.y+ny*width);
+ctx.closePath();
+
+ctx.fillStyle=metal;
+ctx.fill();
+
+ctx.strokeStyle=dark;
+ctx.lineWidth=2;
+ctx.stroke();
+}
+
+/* ===== นิ้ว ===== */
+const fingers=[
+[1,2,3,4],
+[5,6,7,8],
+[9,10,11,12],
+[13,14,15,16],
+[17,18,19,20]
+];
+
+fingers.forEach(f=>{
+
+for(let i=0;i<3;i++){
+
+let a=P(f[i]);
+let b=P(f[i+1]);
+
+// ===== segment หลัก =====
+segment(a,b,10-(i*2));
+
+/* ===== JOINT แบบวงแหวนกลไก ===== */
+ctx.beginPath();
+ctx.arc(b.x,b.y,9,0,Math.PI*2);
+ctx.fillStyle="#1a1d23";
+ctx.fill();
+
+ctx.strokeStyle="#555";
+ctx.lineWidth=2;
+ctx.stroke();
+
+// แกนพลังงานตรงกลาง
+ctx.beginPath();
+ctx.arc(b.x,b.y,4,0,Math.PI*2);
+ctx.fillStyle=neon;
+ctx.shadowColor=neon;
+ctx.shadowBlur=18;
+ctx.fill();
+ctx.shadowBlur=0;
+
+}
+
+/* ===== TIP ปลายนิ้ว ===== */
+let tipPoint=P(f[3]);
+let prev=P(f[2]);
+
+let dx=tipPoint.x-prev.x;
+let dy=tipPoint.y-prev.y;
+let len=Math.sqrt(dx*dx+dy*dy);
+
+let nx=-dy/len;
+let ny=dx/len;
+
+// ทำให้แหลมเล็กกว่า segment ชัดเจน
+ctx.beginPath();
+ctx.moveTo(tipPoint.x,tipPoint.y);
+ctx.lineTo(tipPoint.x+nx*4,tipPoint.y+ny*4);
+ctx.lineTo(tipPoint.x-nx*4,tipPoint.y-ny*4);
+ctx.closePath();
+
+ctx.fillStyle="#f5f5f5";
+ctx.shadowColor=neon;
+ctx.shadowBlur=25;   // glow แรงกว่า joint
+ctx.fill();
+ctx.shadowBlur=0;
+
+});
+
+/* ===== หลังมือ ===== */
+let palm=[P(0),P(5),P(9),P(13),P(17)];
+
+ctx.beginPath();
+ctx.moveTo(palm[0].x,palm[0].y);
+for(let i=1;i<palm.length;i++){
+ctx.lineTo(palm[i].x,palm[i].y);
+}
+ctx.closePath();
+
+ctx.fillStyle=metal;
+ctx.fill();
+
+ctx.strokeStyle=dark;
+ctx.lineWidth=3;
+ctx.stroke();
+
+/* ===== core กลางมือ ===== */
+let center=P(9);
+
+ctx.beginPath();
+ctx.arc(center.x,center.y,12,0,Math.PI*2);
+ctx.fillStyle=joint;
+ctx.fill();
+
+ctx.beginPath();
+ctx.arc(center.x,center.y,6,0,Math.PI*2);
+ctx.fillStyle=neon;
+ctx.shadowColor=neon;
+ctx.shadowBlur=20;
+ctx.fill();
+ctx.shadowBlur=0;
+
+/* ===== ข้อมือเป็นโมดูลหนา ===== */
+let wrist=P(0);
+
+ctx.beginPath();
+ctx.rect(wrist.x-28,wrist.y+8,56,24);
+ctx.fillStyle=dark;
+ctx.fill();
+
+ctx.strokeStyle=joint;
+ctx.lineWidth=3;
+ctx.stroke();
+
+ctx.beginPath();
+ctx.rect(wrist.x-15,wrist.y+14,30,10);
+ctx.fillStyle=neon;
+ctx.shadowColor=neon;
+ctx.shadowBlur=15;
+ctx.fill();
+ctx.shadowBlur=0;
+
+ctx.restore();
+}
+
+/* ================= MEDIAPIPE ================= */
+
+const hands=new Hands({
+locateFile:file=>`https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`
+});
+
+hands.setOptions({
+maxNumHands:2,
+modelComplexity:0,
+minDetectionConfidence:0.7,
+minTrackingConfidence:0.7
+});
+
+hands.onResults(results=>{
+
+ctx.clearRect(0,0,canvas.width,canvas.height);
+
+drawCamera();
+
+let activeCol=-1;
+let activeRow=-1;
+
+if(results.multiHandLandmarks){
+
+results.multiHandLandmarks.forEach((lm,i)=>{
+
+let handed=results.multiHandedness[i].label;
+
+drawHand(lm,handed==="Right"?"#ff0000":"#00ffcc");
+
+let x=(1-lm[8].x)*canvas.width;
+let y=lm[8].y*canvas.height;
+
+let col=Math.floor(x/(canvas.width/COLS));
+let row=Math.floor(y/(canvas.height/ROWS));
+
+if(handed==="Right"){
+if(col>=0&&col<COLS&&row>=0&&row<ROWS){
+activeCol=col;
+activeRow=row;
+if(detectRightPinch(lm)){
+play(midiToFreq(getNote(col,row)));
+}
+}
+}
+
+if(handed==="Left") handleLeft(lm);
+
+});
+}
+
+drawGrid(activeCol,activeRow);
+
+ctx.fillStyle="#00ff00";
+ctx.font="bold 70px monospace";
+ctx.fillText("KEY OFFSET: "+keyOffset,50,90);
+
+});
+
+/* ================= CAMERA ================= */
+
+const camera=new Camera(video,{
+onFrame:async()=>{await hands.send({image:video});},
+width:480,
+height:360
+});
+
+camera.start();
+</script>
+</body>
+</html>
